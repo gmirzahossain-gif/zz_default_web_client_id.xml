@@ -1,0 +1,88 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -d "$ANDROID_HOME/cmdline-tools/latest/bin" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          fi
+
+      - name: Restore debug keystore
+        run: |
+          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Check google-services.json
+        run: |
+          if [ -f app/google-services.json ]; then
+            echo "Found app/google-services.json"
+          else
+            echo "::warning::app/google-services.json is missing! Sign-in and cloud sync will not work."
+            mkdir -p app/src/main/res/values
+            printf '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <string name="default_web_client_id" translatable="false"></string>\n</resources>\n' > app/src/main/res/values/zz_default_web_client_id.xml
+          fi
+
+      - name: Fix default_web_client_id safely
+        run: |
+          python3 -c "from pathlib import Path; p=Path('app/src/main/java/com/example/auth/AuthHelper.kt'); old='context.getString(R.string.default_web_client_id)'; new='(context.resources.getIdentifier(\"default_web_client_id\", \"string\", context.packageName).takeIf { it != 0 }?.let { context.getString(it) } ?: \"\")'; p.exists() and p.write_text(p.read_text().replace(old, new))"
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x ./gradlew
+
+      - name: Build Debug APK
+        run: |
+          set -o pipefail
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.workers.max=2 2>&1 | tee build.log
+
+      - name: Show exact error summary on failure
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            echo "===== EXACT ERROR SUMMARY ====="
+            grep -n -C 5 -E "FAILURE:|What went wrong|Execution failed for task|Caused by:|^e: " build.log | head -n 80 || true
+            python3 - <<'PY'
+          import pathlib
+          lines = [l.strip() for l in pathlib.Path("build.log").read_text(errors="replace").splitlines() if l.strip()]
+          hits = []
+          for l in lines:
+              if l.startswith("> Task "):
+                  continue
+              if any(k in l for k in ("FAILURE:", "What went wrong:", "Execution failed for task", "Caused by:", "OutOfMemoryError")) or l.startswith("e: "):
+                  hits.append(l)
+          if not hits:
+              hits = [l for l in lines if not l.startswith("at ")][-6:]
+          for h in hits[:8]:
+              safe = h.replace("%", "%25").replace("\r", "").replace("\n", " ")[:300]
+              print(f"::error::{safe}")
+          PY
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HSF-Portal-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
